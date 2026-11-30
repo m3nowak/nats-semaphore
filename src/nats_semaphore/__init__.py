@@ -5,15 +5,16 @@ import re
 import sys
 import warnings
 from asyncio import Semaphore, TimeoutError
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 from nats.aio.client import Client as NATS
 from nats.js import JetStreamContext
 from nats.js.api import KeyValueConfig, StorageType
-from nats.js.errors import APIError, BucketNotFoundError, KeyWrongLastSequenceError, NoKeysError
+from nats.js.errors import APIError, BucketNotFoundError, KeyNotFoundError, KeyWrongLastSequenceError, NoKeysError
 from nats.js.kv import KeyValue
 
 if sys.version_info >= (3, 11):
@@ -26,10 +27,52 @@ _DESCRIPTION_DEFAULT = "Semaphore Bucket"
 _LOCK_TIMEOUT_DEFAULT = 10.0  # seconds
 _LOCK_TTL_DEFAULT = 10.0  # seconds
 _LOCK_RENEW_INTERVAL_DEFAULT = 5.0  # seconds
+_MISSING_SLOT_RETRY_INTERVAL = 0.01  # seconds
 _WRONG_LAST_SEQUENCE_ERROR = 10071
 _VALID_BUCKET_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 logger = logging.getLogger(__name__)
+
+
+async def _finish_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+    """Finish cleanup before propagating cancellation, even if cancelled again."""
+    task = asyncio.create_task(cleanup)
+    cancellation = None
+    try:
+        while True:
+            try:
+                await asyncio.shield(task)
+                return
+            except asyncio.CancelledError as error:
+                if task.cancelled():
+                    raise
+                cancellation = error
+    finally:
+        if cancellation is not None:
+            raise cancellation
+
+
+async def _open_watcher(kv: KeyValue) -> KeyValue.KeyWatcher:
+    # nats-py may subscribe before returning the watcher. Let watchall
+    # finish on cancellation so cleanup can still get the handle.
+    opening = asyncio.create_task(kv.watchall())
+
+    async def stop() -> None:
+        try:
+            watcher = await opening
+        except (Exception, asyncio.CancelledError):
+            # watchall failed before returning a watcher we can close.
+            return
+        await watcher.stop()
+
+    try:
+        return await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        try:
+            await _finish_cleanup(stop())
+        except Exception:
+            logger.exception("Failed to stop KV watcher after cancelled initialization")
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +201,9 @@ class NatsSemaphoreLock:
         self._revision = revision
         self._renew_task = None
         self._is_lost = False
+        self._start_auto_renew(renew_interval)
 
+    def _start_auto_renew(self, renew_interval: float) -> None:
         if renew_interval > 0:
             self._renew_task = asyncio.create_task(self._auto_renew(renew_interval))
 
@@ -243,62 +288,86 @@ class NatsSemaphore:
         if renew_interval > 0 and renew_interval >= ttl_seconds:
             raise ValueError("renew_interval must be shorter than the semaphore bucket TTL")
 
-        watcher = await kv.watchall()
-        taken_slots: dict[str, float] = {}
-
+        watcher = await _open_watcher(kv)
+        lock = None
         try:
             async with asyncio_timeout(timeout):
-                while True:
-                    now = datetime.now(timezone.utc).timestamp()
+                try:
+                    slot_no, revision = await self._claim_slot(kv, watcher, ttl_seconds)
+                    lock = NatsSemaphoreLock(
+                        name=self._name, slot_no=slot_no, semaphore=self, revision=revision, renew_interval=0
+                    )
+                finally:
+                    await _finish_cleanup(watcher.stop())
+        except BaseException as error:
+            if lock is not None:
+                try:
+                    await _finish_cleanup(lock.release())
+                except Exception:
+                    logger.exception(
+                        "Failed to release slot %s-%s after watcher cleanup failed", self._name, lock._slot_no
+                    )
+            if isinstance(error, TimeoutError):
+                raise TimeoutError(f"Timeout while acquiring semaphore '{self._name}'") from error
+            raise
 
-                    candidates = []
-                    active_taken_slots = {}
-                    for slot in self._slots:
-                        expiry = taken_slots.get(slot)
-                        if expiry is None or now >= expiry:
-                            candidates.append(slot)
+        assert lock is not None
+        lock._start_auto_renew(renew_interval)
+        return lock
+
+    async def _claim_slot(self, kv: KeyValue, watcher: KeyValue.KeyWatcher, ttl_seconds: float) -> tuple[int, int]:
+        taken_slots: dict[str, float] = {}
+        retry_slots: set[str] = set()
+
+        while True:
+            now = datetime.now(timezone.utc).timestamp()
+
+            candidates = []
+            active_taken_slots = {}
+            for slot in self._slots:
+                expiry = taken_slots.get(slot)
+                if expiry is None or now >= expiry or slot in retry_slots:
+                    candidates.append(slot)
+                else:
+                    active_taken_slots[slot] = expiry
+            taken_slots = active_taken_slots
+            retry_slots.clear()
+
+            for candidate in candidates:
+                try:
+                    revision = await kv.create(candidate, b"LOCKED")
+                except KeyNotFoundError:
+                    # The key disappeared during create's revision check.
+                    # Retry even if the watcher never sees the disappearance.
+                    retry_slots.add(candidate)
+                except KeyWrongLastSequenceError:
+                    pass
+                else:
+                    return int(candidate.rsplit("-", 1)[-1]), revision
+
+            next_expiry = min(taken_slots.values()) if taken_slots else float("inf")
+            wait_time = max(0.0, next_expiry - now)
+
+            if wait_time == float("inf"):
+                wait_time = 1.0
+            if retry_slots:
+                wait_time = min(wait_time, _MISSING_SLOT_RETRY_INTERVAL)
+
+            try:
+                ud = await watcher.updates(timeout=wait_time)
+                if ud:
+                    if ud.key in self._slots:
+                        if ud.operation == "DEL" or ud.operation == "PURGE":
+                            taken_slots.pop(ud.key, None)
                         else:
-                            active_taken_slots[slot] = expiry
-                    taken_slots = active_taken_slots
-
-                    for candidate in candidates:
-                        try:
-                            revision = await kv.create(candidate, b"LOCKED")
-                            await watcher.stop()
-                            return NatsSemaphoreLock(
-                                name=self._name,
-                                slot_no=int(candidate.split("-")[-1]),
-                                semaphore=self,
-                                revision=revision,
-                                renew_interval=renew_interval,
-                            )
-                        except KeyWrongLastSequenceError:
-                            pass
-
-                    next_expiry = min(taken_slots.values()) if taken_slots else float("inf")
-                    wait_time = max(0.0, next_expiry - now)
-
-                    if wait_time == float("inf"):
-                        wait_time = 1.0
-
-                    try:
-                        ud = await watcher.updates(timeout=wait_time)
-                        if ud:
-                            if ud.key in self._slots:
-                                if ud.operation == "DEL" or ud.operation == "PURGE":
-                                    taken_slots.pop(ud.key, None)
-                                else:
-                                    created = 0.0
-                                    if isinstance(ud.created, int):
-                                        created = ud.created / 1e9
-                                    elif hasattr(ud.created, "timestamp"):
-                                        created = ud.created.timestamp()  # type: ignore
-                                    taken_slots[ud.key] = created + ttl_seconds
-                    except TimeoutError:
-                        pass
-        except TimeoutError:
-            await watcher.stop()
-            raise TimeoutError(f"Timeout while acquiring semaphore '{self._name}'")
+                            created = 0.0
+                            if isinstance(ud.created, int):
+                                created = ud.created / 1e9
+                            elif hasattr(ud.created, "timestamp"):
+                                created = ud.created.timestamp()  # type: ignore
+                            taken_slots[ud.key] = created + ttl_seconds
+            except TimeoutError:
+                pass
 
     @asynccontextmanager
     async def lock(
